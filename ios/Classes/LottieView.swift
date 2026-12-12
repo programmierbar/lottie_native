@@ -12,6 +12,8 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
     let animationView: LottieAnimationView
     var eventSink: FlutterEventSink?
     private var animationLoadToken = 0
+    private var methodChannel: FlutterMethodChannel?
+    private var eventChannel: FlutterEventChannel?
 
     init(_ frame: CGRect, viewId: Int64, args: Any?, registrar: FlutterPluginRegistrar) {
         self.frame = frame
@@ -22,18 +24,33 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
         create(args: args)
     }
 
+    // The binary messenger keeps channel handlers until they are removed, so
+    // they reference this view weakly and are removed once it is released.
+    deinit {
+        methodChannel?.setMethodCallHandler(nil)
+        eventChannel?.setStreamHandler(nil)
+    }
+
     func create(args: Any?) {
         let channel = FlutterMethodChannel(
             name: "de.lotum/lottie_native_\(viewId)",
             binaryMessenger: registrar.messenger()
         )
-        channel.setMethodCallHandler(methodCall)
+        channel.setMethodCallHandler { [weak self] call, result in
+            guard let self else {
+                result(FlutterMethodNotImplemented)
+                return
+            }
+            self.methodCall(call: call, result: result)
+        }
+        methodChannel = channel
 
-        let eventChannel = FlutterEventChannel(
+        let stateChannel = FlutterEventChannel(
             name: "de.lotum/lottie_native_state_\(viewId)",
             binaryMessenger: registrar.messenger()
         )
-        eventChannel.setStreamHandler(self)
+        stateChannel.setStreamHandler(WeakStreamHandler(self))
+        eventChannel = stateChannel
 
         if let argsDict = args as? [String: Any] {
             let url = argsDict["url"] as? String ?? nil
@@ -61,8 +78,8 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
             }
         }
         
-        animationView.animationLoaded = { animationView, animation in
-            self.updateState(state: "loaded")
+        animationView.animationLoaded = { [weak self] _, _ in
+            self?.updateState(state: "loaded")
         }
     }
 
@@ -71,12 +88,20 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
     }
     
     private func playAnimation() {
-        animationView.play(completion: animationFinished)
+        animationView.play(completion: finishedHandler)
         updateState(state: "started")
     }
 
     private func animationFinished(finished: Bool) {
         updateState(state: finished ? "finished" : "cancelled")
+    }
+
+    // A looping animation never completes, so a strong completion would keep
+    // this view alive through the animation view.
+    private var finishedHandler: LottieCompletionBlock {
+        return { [weak self] finished in
+            self?.animationFinished(finished: finished)
+        }
     }
     
     private func updateState(state: String) {
@@ -102,10 +127,10 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
             let toProgress = props["toProgress"] as! CGFloat
             if let fromProgress = props["fromProgress"] as? CGFloat {
                 animationView.play(fromProgress: fromProgress, toProgress: toProgress,
-                                    completion: animationFinished)
+                                    completion: finishedHandler)
             } else {
                 animationView.play(toProgress: toProgress,
-                                    completion: animationFinished)
+                                    completion: finishedHandler)
             }
             result(nil)
             updateState(state: "started")
@@ -116,12 +141,12 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
                 animationView.play(
                     fromFrame: fromFrame as? AnimationFrameTime,
                     toFrame: AnimationFrameTime(truncating: toFrame),
-                    completion: animationFinished
+                    completion: finishedHandler
                 )
             } else {
                 animationView.play(
                     toFrame: AnimationFrameTime(truncating: toFrame),
-                    completion: animationFinished
+                    completion: finishedHandler
                 )
             }
             result(nil)
@@ -378,7 +403,12 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
 
         LottieAnimation.loadedFrom(
             url: url,
-            closure: { animation in
+            closure: { [weak self] animation in
+                guard let self else {
+                    result?(nil)
+                    return
+                }
+
                 if loadToken != self.animationLoadToken {
                     result?(nil)
                     return
@@ -445,5 +475,26 @@ public class LottieView: NSObject, FlutterPlatformView, FlutterStreamHandler {
         }
 
         return true
+    }
+}
+
+/// Forwards stream callbacks without retaining the view, because the event
+/// channel retains its handler for as long as it is registered.
+private final class WeakStreamHandler: NSObject, FlutterStreamHandler {
+    private weak var target: FlutterStreamHandler?
+
+    init(_ target: FlutterStreamHandler) {
+        self.target = target
+    }
+
+    func onListen(
+        withArguments arguments: Any?,
+        eventSink events: @escaping FlutterEventSink
+    ) -> FlutterError? {
+        return target?.onListen(withArguments: arguments, eventSink: events)
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        return target?.onCancel(withArguments: arguments)
     }
 }
